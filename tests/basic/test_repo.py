@@ -65,6 +65,28 @@ class TestRepo(unittest.TestCase):
             git_repo = GitRepo(InputOutput(), None, ".")
             self.assertFalse(git_repo.has_staged_changes())
 
+    def test_commit_staged_only_ignores_fnames(self):
+        with GitTemporaryDirectory():
+            raw_repo = git.Repo()
+            Path("a.txt").write_text("a1\n")
+            Path("b.txt").write_text("b1\n")
+            raw_repo.git.add("a.txt", "b.txt")
+            raw_repo.git.commit("-m", "initial")
+            head_before = raw_repo.head.commit.hexsha
+
+            git_repo = GitRepo(InputOutput(), None, ".")
+            Path("b.txt").write_text("b2\n")
+            self.assertIsNone(git_repo.commit(message="nothing staged", staged_only=True))
+            self.assertEqual(raw_repo.head.commit.hexsha, head_before)
+
+            Path("a.txt").write_text("a2\n")
+            raw_repo.git.add("a.txt")
+            git_repo.commit(fnames=["b.txt"], message="staged", staged_only=True)
+
+            committed = raw_repo.git.show("--name-only", "--pretty=format:", "HEAD").split()
+            self.assertEqual(committed, ["a.txt"])
+            self.assertEqual(raw_repo.git.diff("--name-only"), "b.txt")
+
     def test_diffs_nonempty_repo(self):
         with GitTemporaryDirectory():
             repo = git.Repo()

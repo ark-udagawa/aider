@@ -449,6 +449,39 @@ class GitRepo:
         except ANY_GIT_ERROR as err:
             self.io.tool_error(f"Unable to diff staged changes: {err}")
 
+    def add_all(self):
+        """Stage every change to tracked files, plus untracked files.
+
+        These untracked files are left out (files ignored by git are never included):
+        - Aider's own files (.aider*: chat history, tags cache, ...) in any directory
+        - Files ignored by aider (.aiderignore), since staged diffs are sent to the LLM
+        """
+        # No pathspec: it covers the whole tree, and a pathspec fails when nothing is tracked yet
+        self.repo.git.add("-u")
+
+        output = self.repo.git.ls_files(
+            "--others", "--exclude-standard", "--full-name", "-z", "--", ":(top)"
+        )
+        untracked = [path for path in output.split("\0") if path]
+        candidates = [
+            path
+            for path in untracked
+            if not any(part.startswith(".aider") for part in path.split("/"))
+        ]
+
+        # Bypass the cache so that the latest .aiderignore is applied
+        self.refresh_aider_ignore()
+        ignored = {path for path in candidates if self.ignored_file_raw(path)}
+        if ignored:
+            self.io.tool_warning(
+                f"Skipped untracked files ignored by aider: {', '.join(sorted(ignored))}"
+            )
+
+        # Add in chunks to stay below the command line length limit
+        pathspecs = [f":(top,literal){path}" for path in candidates if path not in ignored]
+        for start in range(0, len(pathspecs), 100):
+            self.repo.git.add("--", *pathspecs[start : start + 100])
+
     def diff_commits(self, pretty, from_commit, to_commit):
         args = []
         if pretty:

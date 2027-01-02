@@ -527,6 +527,180 @@ class TestCommands(TestCase):
             self.assertEqual(repo.head.commit.hexsha, head_before)
             self.assertTrue(repo.is_dirty())
 
+    def _setup_mixed_changes_repo(self):
+        """Create a repo with a staged, an unstaged, an untracked and an ignored file."""
+        repo = git.Repo()
+        Path("staged.txt").write_text("v1\n")
+        Path("unstaged.txt").write_text("v1\n")
+        Path(".gitignore").write_text("ignored.txt\n")
+        repo.git.add("staged.txt", "unstaged.txt", ".gitignore")
+        repo.git.commit("-m", "initial")
+
+        Path("staged.txt").write_text("v2\n")
+        repo.git.add("staged.txt")
+        Path("unstaged.txt").write_text("v2\n")
+        Path("untracked.txt").write_text("new\n")
+        Path("ignored.txt").write_text("ignore me\n")
+        return repo
+
+    def _committed_files(self, repo):
+        return set(repo.git.show("--name-only", "--pretty=format:", "HEAD").split())
+
+    def _create_commands(self, **kwargs):
+        io = InputOutput(pretty=False, fancy_input=False, yes=True)
+        return Commands(io, Coder.create(self.GPT35, None, io, **kwargs))
+
+    def test_cmd_commit_all(self):
+        for message in [None, "Everything"]:
+            with self.subTest(message=message), GitTemporaryDirectory():
+                repo = self._setup_mixed_changes_repo()
+                commands = self._create_commands()
+
+                with mock.patch.object(
+                    GitRepo, "get_commit_message", return_value="Generated"
+                ) as mock_message:
+                    commands.run(f"/commit-all {message or ''}")
+
+                self.assertEqual(repo.head.commit.message.strip(), message or "Generated")
+                if not message:
+                    diffs = mock_message.call_args.args[0]
+                    self.assertIn("b/staged.txt", diffs)
+                    self.assertIn("b/unstaged.txt", diffs)
+                    self.assertIn("b/untracked.txt", diffs)
+                    self.assertNotIn("ignored.txt", diffs)
+
+                self.assertEqual(
+                    self._committed_files(repo), {"staged.txt", "unstaged.txt", "untracked.txt"}
+                )
+                self.assertFalse(repo.is_dirty())
+                self.assertIn("ignored.txt", repo.git.status("--ignored", "--porcelain"))
+                self.assertTrue(all(name.startswith(".aider") for name in repo.untracked_files))
+
+    def test_cmd_commit_all_excludes_aider_files(self):
+        with GitTemporaryDirectory():
+            # The repo has no commits yet
+            repo = git.Repo()
+            commands = self._create_commands()
+            Path("file.txt").write_text("v1\n")
+            Path(".aider.chat.history.md").write_text("history\n")
+            Path(".aider").mkdir(exist_ok=True)
+            Path(".aider/cache.txt").write_text("cache\n")
+
+            commands.cmd_commit_all("first commit")
+
+            self.assertEqual(repo.head.commit.message.strip(), "first commit")
+            self.assertEqual(self._committed_files(repo), {"file.txt"})
+            self.assertIn(".aider.chat.history.md", repo.untracked_files)
+            self.assertIn(".aider/cache.txt", repo.untracked_files)
+
+    def test_cmd_commit_all_includes_tracked_aider_config(self):
+        with GitTemporaryDirectory():
+            repo = git.Repo()
+            Path(".aider.conf.yml").write_text("pretty: true\n")
+            Path(".aiderignore").write_text("foo\n")
+            repo.git.add("-f", ".aider.conf.yml", ".aiderignore")
+            repo.git.commit("-m", "initial")
+            commands = self._create_commands()
+            Path(".aider.conf.yml").write_text("pretty: false\n")
+            Path(".aiderignore").unlink()
+
+            commands.cmd_commit_all("Update config")
+
+            self.assertEqual(self._committed_files(repo), {".aider.conf.yml", ".aiderignore"})
+
+    def test_cmd_commit_all_excludes_nested_aider_files(self):
+        with GitTemporaryDirectory():
+            repo = git.Repo()
+            commands = self._create_commands()
+            Path("sub/.aider").mkdir(parents=True)
+            Path("sub/.aider.chat.history.md").write_text("history\n")
+            Path("sub/.aider/cache.txt").write_text("cache\n")
+            Path("sub/file.txt").write_text("v1\n")
+
+            commands.cmd_commit_all("first commit")
+
+            self.assertEqual(self._committed_files(repo), {"sub/file.txt"})
+
+    def test_cmd_commit_all_skips_untracked_files_in_aiderignore(self):
+        with GitTemporaryDirectory():
+            repo = git.Repo()
+            git_repo = GitRepo(InputOutput(), None, ".", aider_ignore_file=".aiderignore")
+            commands = self._create_commands(repo=git_repo)
+            Path("sub").mkdir()
+            for name in ["secret.txt", "sub/secret.txt", "ok.txt"]:
+                Path(name).write_text(f"content of {name}\n")
+
+            # A cached result must not hide a later change to .aiderignore
+            self.assertFalse(git_repo.ignored_file("secret.txt"))
+            git_repo.aider_ignore_last_check = 0
+            Path(".aiderignore").write_text("secret*\n")
+
+            with (
+                mock.patch.object(
+                    GitRepo, "get_commit_message", return_value="Generated"
+                ) as mock_message,
+                mock.patch.object(git_repo.io, "tool_warning") as mock_warning,
+            ):
+                commands.run("/commit-all")
+
+            mock_warning.assert_called_once_with(
+                "Skipped untracked files ignored by aider: secret.txt, sub/secret.txt"
+            )
+            self.assertNotIn("secret", mock_message.call_args.args[0])
+            self.assertEqual(self._committed_files(repo), {"ok.txt"})
+            self.assertLessEqual({"secret.txt", "sub/secret.txt"}, set(repo.untracked_files))
+
+    def test_cmd_commit_all_with_special_and_many_file_names(self):
+        with GitTemporaryDirectory():
+            repo = git.Repo()
+            commands = self._create_commands()
+            names = {"[a].txt", "-dash.txt", "with space.txt", "日本語.txt"}
+            names |= {f"file{i}.txt" for i in range(205)}
+            for name in names:
+                Path(name).write_text("v1\n")
+
+            commands.cmd_commit_all("first commit")
+
+            self.assertEqual(set(repo.git.ls_files("-z").strip("\0").split("\0")), names)
+
+    def test_cmd_commit_all_from_subdirectory(self):
+        with GitTemporaryDirectory():
+            repo = self._setup_mixed_changes_repo()
+            Path("subdir").mkdir()
+            os.chdir("subdir")
+
+            self._create_commands().cmd_commit_all("Everything")
+
+            self.assertEqual(
+                self._committed_files(repo), {"staged.txt", "unstaged.txt", "untracked.txt"}
+            )
+
+    def test_cmd_commit_all_nothing_to_commit(self):
+        with GitTemporaryDirectory():
+            repo = git.Repo()
+            Path("file.txt").write_text("v1\n")
+            repo.git.add("-A")
+            repo.git.commit("-m", "initial")
+            head_before = repo.head.commit.hexsha
+            commands = self._create_commands()
+
+            with mock.patch.object(commands.io, "tool_warning") as mock_warning:
+                commands.cmd_commit_all("should not commit")
+                mock_warning.assert_called_once_with("No more changes to commit.")
+
+            self.assertEqual(repo.head.commit.hexsha, head_before)
+
+    def test_cmd_commit_still_matches_exactly(self):
+        with GitTemporaryDirectory():
+            commands = self._create_commands()
+
+            self.assertLessEqual(
+                {"/commit", "/commit-all", "/commit-staged"}, set(commands.get_commands())
+            )
+            with mock.patch.object(commands, "cmd_commit") as mock_commit:
+                commands.run("/commit msg")
+                mock_commit.assert_called_once_with("msg")
+
     def test_cmd_add_from_outside_root(self):
         with ChdirTemporaryDirectory() as tmp_dname:
             root = Path("root")
